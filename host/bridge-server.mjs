@@ -129,6 +129,28 @@ export function loadOrCreateClientId(clientName = 'AI Agent', clientKind = 'gene
   return id;
 }
 
+const EXTENSION_ORIGIN = /^chrome-extension:\/\/[a-p]{32}$/;
+
+/**
+ * Who may talk to the bridge: the extension and programs on this computer.
+ * Binding to 127.0.0.1 keeps other machines out, but not the web pages open in
+ * the user's own browser. Browsers label those requests themselves (Origin,
+ * Sec-Fetch-Site) and page scripts cannot forge the labels; the Host check
+ * covers a public name that was re-pointed at 127.0.0.1.
+ */
+export function isTrustedRequest(headers = {}, pathname = '') {
+  let host;
+  try { host = new URL(`http://${headers.host}`).hostname; } catch (_) { return false; }
+  if (host !== BRIDGE_HOST && host !== 'localhost') return false;
+  const { origin } = headers;
+  if (origin !== undefined) {
+    // The extension never calls /api/tool: that endpoint is for local scripts.
+    return EXTENSION_ORIGIN.test(origin) && pathname !== '/api/tool';
+  }
+  const site = headers['sec-fetch-site'];
+  return site === undefined || site === 'none';
+}
+
 export function createBridge({
   clientId,
   clientName = 'AI Agent',
@@ -345,9 +367,14 @@ export function createBridge({
 
   // ── HTTP ───────────────────────────────────────────────────────────────────
   async function handleRequest(req, res) {
-    const url = new URL(req.url, `http://${req.headers.host}`);
+    const url = new URL(req.url, `http://${BRIDGE_HOST}`);
+    if (!isTrustedRequest(req.headers, url.pathname)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'forbidden' }));
+      return;
+    }
     const cors = {
-      'Access-Control-Allow-Origin': '*',
+      ...(req.headers.origin ? { 'Access-Control-Allow-Origin': req.headers.origin, Vary: 'Origin' } : {}),
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
       'Access-Control-Allow-Headers': 'Content-Type',
     };
@@ -683,7 +710,7 @@ export function createBridge({
       // off makes HELLO → GRANT effectively free.
       try { req.socket.setNoDelay(true); } catch (_) { /* ignore */ }
       handleRequest(req, res).catch((error) => {
-        res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+        res.writeHead(500, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ ok: false, error: error.message }));
       });
     });
