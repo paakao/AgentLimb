@@ -44,6 +44,8 @@ export async function diagnose({ clientName, clientKind } = {}) {
     node: { path: process.execPath, version: process.version },
     installation: candidates,
     savedTrustForTarget: identity ? persistedTrust(identity.id) : false,
+    // A paired AI holds no port while it is not using the browser.
+    idleNote: 'A paired AI that is not using the browser is absent from `bridges` by design; its next tool call reconnects. Verify with ping from that AI, not with this list.',
     clientMcpTrust: 'unknown — verify enabled/trusted state in the target AI software',
     bridges,
   };

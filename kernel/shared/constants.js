@@ -48,6 +48,25 @@ export function resolveBridgePorts(raw = typeof process === 'undefined' ? null :
   return ports.length ? ports : BRIDGE_PORTS;
 }
 
+/**
+ * Idle release.
+ *
+ * Every open AI session spawns its own host, and each host used to hold one of
+ * the BRIDGE_PORTS for its whole life. Sixteen idle chats were enough to lock
+ * the seventeenth out. A paired host now listens only while it is being used:
+ * it binds a port on the first tool call and gives it back after this long
+ * without activity. The next call reconnects by itself.
+ *
+ *   AGENTLIMB_IDLE_MS=0   keep the port for the whole session (old behaviour)
+ */
+export const DEFAULT_IDLE_MS = 10 * 60 * 1000;
+
+export function resolveIdleMs(raw = typeof process === 'undefined' ? null : process.env.AGENTLIMB_IDLE_MS) {
+  if (raw == null || String(raw).trim() === '') return DEFAULT_IDLE_MS;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : DEFAULT_IDLE_MS;
+}
+
 /** ~/.agentlimb — stable install location referenced by the copy-prompt. */
 export const HOME_DIR_NAME = '.agentlimb';
 

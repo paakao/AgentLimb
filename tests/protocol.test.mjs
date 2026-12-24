@@ -56,6 +56,9 @@ class McpProcess {
         // default range and would otherwise attach to this test bridge and
         // answer "not authorized".
         AGENTLIMB_BRIDGE_PORTS: TEST_BRIDGE_PORTS.join(','),
+        // These tests look at the handshake and saved trust from the outside, so
+        // the port has to stay open. Idle release: tests/idle-release.test.mjs.
+        AGENTLIMB_IDLE_MS: '0',
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     });

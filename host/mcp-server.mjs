@@ -14,7 +14,7 @@ import readline from 'node:readline';
 
 import { createBridge, loadOrCreateClientId } from './bridge-server.mjs';
 import { HOST_TOOLS } from '../kernel/control/host/tools.js';
-import { APP_NAME, APP_VERSION, APP_BUILD, MCP_PROTOCOL_VERSION } from '../kernel/shared/constants.js';
+import { APP_NAME, APP_VERSION, APP_BUILD, MCP_PROTOCOL_VERSION, resolveIdleMs } from '../kernel/shared/constants.js';
 import { formatStructuredError } from '../kernel/shared/fault-layer.js';
 
 const CLIENT_NAME = process.env.AGENTLIMB_CLIENT_NAME || 'AI Agent';
@@ -23,10 +23,16 @@ const CLIENT_KIND = process.env.AGENTLIMB_CLIENT_KIND || 'generic';
 // the side panel can say exactly which software connected.
 const EXPLICIT_CLIENT_NAME = !!process.env.AGENTLIMB_CLIENT_NAME;
 
+// How long an unused host keeps its port. 0 = for the whole session.
+const IDLE_MS = resolveIdleMs();
+
 let bridge;
 let starting;
+let idleTimer = null;
 let mcpInitialized = false;
-async function startBridge(clientInfo) {
+
+/** Create the bridge. It holds no port until openBridge() is called. */
+function prepareBridge(clientInfo) {
   const name = EXPLICIT_CLIENT_NAME ? CLIENT_NAME : String(clientInfo?.name || CLIENT_NAME).trim() || CLIENT_NAME;
   bridge = createBridge({
     clientId: loadOrCreateClientId(name, CLIENT_KIND),
@@ -65,8 +71,7 @@ async function startBridge(clientInfo) {
       });
     },
   });
-  const port = await bridge.start();
-  console.error(`[agentlimb] MCP server ready — bridge on 127.0.0.1:${port}, client=${name} (${CLIENT_KIND})`);
+  console.error(`[agentlimb] MCP server ready — client=${name} (${CLIENT_KIND}), idle release: ${IDLE_MS > 0 ? `${Math.round(IDLE_MS / 1000)}s` : 'off'}`);
   console.error(`[agentlimb] saved trust: ${bridge.isPaired() ? 'yes' : 'no'}; live browser authorization is verified by the GRANT reply and tools/call ping`);
   // A restart restores trust silently. If the browser is already there, the
   // agent should hear about it now rather than discovering it by accident.
@@ -77,6 +82,37 @@ async function startBridge(clientInfo) {
       data: `Saved pairing found for "${name}". Trust is persistent — if the browser authorizes this session you will not need to pair again. Call ping to check the live connection state.`,
     });
   }
+}
+
+/**
+ * Bind a port if this host does not hold one. Concurrent calls share one start,
+ * and a failed start (every port taken) is retried by the next call instead of
+ * disabling the tools for the rest of the session.
+ */
+async function openBridge() {
+  if (bridge.isRunning()) return false;
+  starting ||= bridge.start().finally(() => { starting = null; });
+  const port = await starting;
+  console.error(`[agentlimb] bridge open on 127.0.0.1:${port}`);
+  scheduleIdleCheck();
+  return true;
+}
+
+/**
+ * Give the port back after IDLE_MS without activity. An AI that is not paired
+ * yet stays reachable: the browser has to find it before it can be authorized.
+ */
+function scheduleIdleCheck() {
+  clearTimeout(idleTimer);
+  if (!(IDLE_MS > 0) || !bridge.isRunning()) return;
+  const idle = bridge.isPaired() ? bridge.idleForMs() : 0;
+  if (idle >= IDLE_MS) {
+    bridge.stop();
+    console.error(`[agentlimb] idle for ${Math.round(idle / 1000)}s — port released, the next tool call reconnects`);
+    return;
+  }
+  idleTimer = setTimeout(scheduleIdleCheck, Math.max(50, IDLE_MS - idle));
+  idleTimer.unref?.();
 }
 
 // ── MCP stdio plumbing ────────────────────────────────────────────────────────
@@ -139,6 +175,7 @@ function buildInstructions() {
     '- Keep `javascript_eval` scripts short and non-blocking; never put long polling or sleep loops inside `javascript_eval` (use `wait` instead).',
     '- Reply to side-panel messages with `say`; finish every browser task with `say` so the panel shows your answer.',
     '- Panel messages arrive on your next tool result and already carry the user\'s current page context.',
+    '- An unused connection is released after a while and reopened automatically by the next tool call, so the first call after a pause can take a few seconds. That is normal: do not reinstall, re-pair or restart anything.',
     '- If the user presses STOP, halt further browser actions and acknowledge with `say`.',
     '- Reply in the user\'s language.',
     '',
@@ -161,8 +198,12 @@ async function handleRequest(request) {  if (!request || request.jsonrpc !== '2.
       // The agent software tells us its own name here — the side panel then shows
       // "正在与 <name> 驱动浏览器" with no user input. Identify the actual MCP
       // client BEFORE the extension sees the first HELLO.
-      starting ||= startBridge(request.params?.clientInfo);
-      await starting;
+      if (!bridge) prepareBridge(request.params?.clientInfo);
+      // A paired AI connects on first use. A new one must be visible right away,
+      // or the copy-prompt pairing would have nothing to find.
+      if (!(IDLE_MS > 0) || !bridge.isPaired()) {
+        await openBridge().catch((error) => console.error(`[agentlimb] ${error.message}`));
+      }
       reply(request.id, {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: { tools: {}, logging: {} },
@@ -196,11 +237,10 @@ async function handleRequest(request) {  if (!request || request.jsonrpc !== '2.
 }
 
 async function handleToolCall(request) {
-  if (!starting) {
+  if (!bridge) {
     replyError(request.id, -32002, 'Initialize MCP before calling tools.');
     return;
   }
-  await starting;
   const name = request.params?.name;
   const args = request.params?.arguments || {};
   const tool = HOST_TOOLS.find((t) => t.name === name);
@@ -213,6 +253,9 @@ async function handleToolCall(request) {
   // is what makes the panel a real conversation with the agent.
   if (name === 'say') {
     try {
+      // Reopened just for this message: wait for the panel, or it would be
+      // broadcast to nobody.
+      if (await openBridge() && bridge.isPaired()) await bridge.waitReady();
       const ok = bridge.sayToUser(args.text, args.browser);
       const content = [{ type: 'text', text: ok ? 'Delivered to the user\'s side panel.' : 'Empty message ignored.' }];
       reply(request.id, { content });
@@ -223,6 +266,7 @@ async function handleToolCall(request) {
   }
 
   try {
+    await openBridge();
     const { result, userMessages, browser } = await bridge.callTool(name, args);
     const grantedBrowsers = bridge.listBrowsers().filter((b) => b.authorized);
     // `ping` is the connection self-check. The pong proves the round trip; the

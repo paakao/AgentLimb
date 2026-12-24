@@ -156,6 +156,10 @@ export function createBridge({
   let server = null;
   let port = null;
   let heartbeat = null;
+  // Idle tracking: the host gives its port back once nothing has happened for a
+  // while (see resolveIdleMs). A running call always counts as activity.
+  let lastActivityAt = Date.now();
+  let inFlight = 0;
   // /health is polled several times per second by every browser tab's discovery
   // loop. Reading the trust files on each probe blocked the event loop for tens
   // of milliseconds and delayed the very handshake it was reporting on, so the
@@ -165,6 +169,10 @@ export function createBridge({
   // Set from MCP initialize.params.clientInfo.name — the agent software tells
   // us who it is, so the user never has to type a name to authorize it.
   let effectiveClientName = clientName;
+
+  function touch() {
+    lastActivityAt = Date.now();
+  }
 
   function log(level, message) {
     onLog?.(level, message);
@@ -517,6 +525,7 @@ export function createBridge({
 
       case WIRE.USER_MESSAGE: {
         const bInfo = browserConn?.browser || null;
+        touch();
         log('info', `user message: ${frame.text}${frame.page ? ` (page: ${frame.page.url})` : ''}${bInfo ? ` [browser: ${bInfo.label}]` : ''}`);
         onUserMessage?.(frame.text, frame.page, bInfo);
         // Relay to every browser so the panel chat and tool-result queues see it.
@@ -561,7 +570,8 @@ export function createBridge({
   const NOT_AUTHORIZED = 'This AI is not authorized by the browser yet. Ask the user to click the copy-prompt button in the AgentLimb side panel — that authorizes the next AI for 30 minutes. No MCP config change or restart is needed; just retry after the user clicks.';
 
   // ── tool calls ──────────────────────────────────────────────────────────────
-  async function callTool(tool, args = {}, timeoutMs = 65000) {
+  /** Wait until an authorized browser is attached, or explain why there is none. */
+  async function attachBrowser() {
     if (!activeConnection()) {
       // No authorized browser. Three different situations:
       //  (a) the extension never connected — fail fast, nothing will happen
@@ -569,7 +579,9 @@ export function createBridge({
       //  (c) it connected and the grant is still in flight — wait a beat
       if (deniedReason) throw new Error(NOT_AUTHORIZED);
       if (!everConnected) {
-        const deadline = Date.now() + 20000;
+        // A known AI that just reopened its port may have to wait for Chrome to
+        // revive a suspended extension worker (30 s alarm floor).
+        const deadline = Date.now() + (isPaired() ? 35000 : 20000);
         while (Date.now() < deadline && !everConnected) {
           await new Promise((r) => setTimeout(r, 500));
         }
@@ -591,6 +603,25 @@ export function createBridge({
         );
       }
     }
+  }
+
+  /** Whatever runs in here keeps the port, however long it takes. */
+  async function whileBusy(work) {
+    inFlight += 1;
+    touch();
+    try {
+      return await work();
+    } finally {
+      inFlight -= 1;
+      touch();
+    }
+  }
+
+  const waitReady = () => whileBusy(attachBrowser);
+  const callTool = (tool, args = {}, timeoutMs = 65000) => whileBusy(() => runTool(tool, args, timeoutMs));
+
+  async function runTool(tool, args, timeoutMs) {
+    await attachBrowser();
     const { browser: targetBrowser, ...rawCleanArgs } = args || {};
     let cleanArgs = rawCleanArgs;
     if (tool === 'upload_file') {
@@ -639,6 +670,13 @@ export function createBridge({
 
   // ── lifecycle ───────────────────────────────────────────────────────────────
   async function start() {
+    // The bridge can be stopped while idle and started again later, so nothing
+    // learned from the previous connection may leak into the new one.
+    activeBrowserId = null;
+    deniedReason = null;
+    everConnected = false;
+    port = null;
+    touch();
     server = createServer((req, res) => {
       // The handshake is three tiny frames on two connections. With Nagle on,
       // the delayed-ACK timer adds a flat ~40 ms to every pairing; turning it
@@ -665,7 +703,10 @@ export function createBridge({
         // port taken — try the next one
       }
     }
-    if (port == null) throw new Error(`no free port in ${candidates.join(', ')}`);
+    if (port == null) {
+      server = null;
+      throw new Error(`no free port in ${candidates.join(', ')}`);
+    }
 
     // Heartbeat: keeps a live extension worker from idling out (well under the
     // 30 s limit) and detects dead browsers. The extension answers each PING
@@ -690,6 +731,7 @@ export function createBridge({
 
   function stop() {
     if (heartbeat) clearInterval(heartbeat);
+    heartbeat = null;
     for (const pending of pendingToolCalls.values()) {
       clearTimeout(pending.timer);
       if (pending.disconnectTimer) clearTimeout(pending.disconnectTimer);
@@ -700,7 +742,15 @@ export function createBridge({
     }
     sseClients.clear();
     tokenIndex.clear();
-    if (server) server.close();
+    activeBrowserId = null;
+    if (server) {
+      server.close();
+      // Browsers keep sockets alive and reuse them. Left open, they would still
+      // reach this process after another host has taken over the port.
+      server.closeAllConnections?.();
+      server = null;
+    }
+    port = null;
   }
 
   /**
@@ -711,6 +761,7 @@ export function createBridge({
   function sayToUser(text, targetBrowser) {
     const clean = String(text || '').trim();
     if (!clean) return false;
+    touch();
     const at = new Date().toISOString();
     if (targetBrowser) {
       const targetConn = resolveBrowser(targetBrowser);
@@ -737,7 +788,11 @@ export function createBridge({
     },
     stop,
     callTool,
+    waitReady,
     sayToUser,
+    isRunning: () => port != null,
+    /** Milliseconds without activity; 0 while a call is still running. */
+    idleForMs: () => (inFlight > 0 ? 0 : Date.now() - lastActivityAt),
     isPaired,
     getPort: () => port,
     getActiveBrowser: () => activeBrowserId != null,

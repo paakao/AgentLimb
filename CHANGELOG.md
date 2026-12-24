@@ -13,6 +13,12 @@
 
 ## 0.9.6 / l29 — 2026-12-18
 
+### 复刻版补充（paakao）
+
+- **闲置自动让出端口、用时自动重连**：已配对的 AI 打开会话时不再占用 `BRIDGE_PORTS`，第一次调用浏览器工具才连接；连续 10 分钟没有活动就释放端口，下一次调用自动连回。解决打开 16 个以上会话后新会话报 `no free port` 的问题。只改宿主端，不需要更新 Chrome 扩展。
+- `AGENTLIMB_IDLE_MS` 可调闲置时长（毫秒），设为 `0` 恢复旧行为；未配对的新 AI 仍在启动时立即可见，不影响首次授权。
+- 端口全被占用时不再让整个会话失去工具：本次调用报错，之后的调用会自动重试。
+
 **动作后轻量页面增量回执（`UNCHANGED_STATE` 防无效点击）与 4 层结构化报错标签**
 
 - **动作后零副作用轻量页面增量（`kernel/shared/state-delta.js` · `kernel/control/content/a11y-tree.js` · `kernel/control/background/router.js`）**：新增 `AGENTLIMB_STATE_DIGEST` 亚毫秒级页面状态指纹（URL、标题、滚动位移、焦点与密码脱敏输入摘要、可见弹窗/告警、勾选展开态、DOM 节点数与文本哈希），在 `computer`（`click`/`type`/`key`/`scroll`/`drag`）与 `form_input` 执行后自动附带紧凑 `delta` 摘要；若动作未引起任何可观测变化则显式标出 `warning: "UNCHANGED_STATE"`，帮助上层 AI 立刻识破无效点击并减少多余的确认性 `read_page`/截图轮次。探针严格零副作用（不触发唤醒重载或孤立世界注入）。
